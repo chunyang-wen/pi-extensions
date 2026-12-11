@@ -2,6 +2,30 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 
+type DivergenceStrategy = "prompt" | "rebase" | "merge" | "ff-only";
+
+interface ParsedMainArguments {
+	requestedBranch: string;
+	strategy: DivergenceStrategy;
+	error?: string;
+}
+
+interface UpstreamResolution {
+	remoteName: string;
+	upstreamRef: string;
+	remoteBranch: string;
+}
+
+interface DivergenceCounts {
+	ahead: number;
+	behind: number;
+}
+
+interface AutostashRestoreOutcome {
+	restored: boolean;
+	conflictError?: string;
+}
+
 async function runGit(
 	pi: ExtensionAPI,
 	argumentsList: string[],
@@ -14,32 +38,46 @@ async function runGit(
 	});
 }
 
-async function resolveDefaultBranch(pi: ExtensionAPI, workingDirectory: string): Promise<string> {
-	const originHead = await runGit(
-		pi,
-		["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-		workingDirectory,
-	);
-	if (originHead.code === 0) {
-		const fullReference = originHead.stdout.trim();
-		const slashIndex = fullReference.indexOf("/");
-		const branchName = slashIndex >= 0 ? fullReference.slice(slashIndex + 1) : fullReference;
-		if (branchName) {
-			return branchName;
+function parseMainArguments(rawArguments: string): ParsedMainArguments {
+	const tokens = rawArguments
+		.trim()
+		.split(/\s+/)
+		.filter((token) => token.length > 0);
+
+	let requestedBranch = "";
+	let strategy: DivergenceStrategy = "prompt";
+
+	for (const token of tokens) {
+		if (token === "--rebase") {
+			strategy = "rebase";
+			continue;
 		}
+		if (token === "--merge") {
+			strategy = "merge";
+			continue;
+		}
+		if (token === "--ff-only") {
+			strategy = "ff-only";
+			continue;
+		}
+		if (token.startsWith("-")) {
+			return {
+				requestedBranch: "",
+				strategy,
+				error: `Unknown option: ${token} (supported: --rebase, --merge, --ff-only)`,
+			};
+		}
+		if (requestedBranch) {
+			return {
+				requestedBranch: "",
+				strategy,
+				error: `Unexpected extra argument: ${token}`,
+			};
+		}
+		requestedBranch = token;
 	}
 
-	const hasMain = await runGit(pi, ["show-ref", "--verify", "--quiet", "refs/heads/main"], workingDirectory);
-	if (hasMain.code === 0) {
-		return "main";
-	}
-
-	const hasMaster = await runGit(pi, ["show-ref", "--verify", "--quiet", "refs/heads/master"], workingDirectory);
-	if (hasMaster.code === 0) {
-		return "master";
-	}
-
-	return "main";
+	return { requestedBranch, strategy };
 }
 
 function summarizeGitError(stderr: string, stdout: string, fallbackMessage: string): string {
@@ -51,10 +89,34 @@ function summarizeGitError(stderr: string, stdout: string, fallbackMessage: stri
 		.split("\n")
 		.map((line) => line.trim())
 		.filter((line) => line.length > 0);
-	return lines.slice(0, 3).join(" | ");
+
+	const highSignalLines = lines.filter(
+		(line) =>
+			line.startsWith("fatal:") ||
+			line.startsWith("error:") ||
+			line.startsWith("CONFLICT ") ||
+			line.includes("would be overwritten"),
+	);
+	if (highSignalLines.length > 0) {
+		return highSignalLines.slice(0, 3).join(" | ");
+	}
+
+	const filteredLines = lines.filter(
+		(line) => !line.startsWith("From ") && !line.startsWith("hint:") && !line.includes("-> origin/"),
+	);
+	const chosenLines = filteredLines.length > 0 ? filteredLines : lines;
+	return chosenLines.slice(0, 3).join(" | ");
+}
+
+function isUntrackedOverwriteError(stderr: string, stdout: string): boolean {
+	const combined = `${stderr}\n${stdout}`.toLowerCase();
+	return combined.includes("untracked working tree files would be overwritten");
 }
 
 function isDirtyTreeConflictError(stderr: string, stdout: string): boolean {
+	if (isUntrackedOverwriteError(stderr, stdout)) {
+		return false;
+	}
 	const combined = `${stderr}\n${stdout}`.toLowerCase();
 	return (
 		combined.includes("would be overwritten by") ||
@@ -74,13 +136,33 @@ function isMissingBranchError(stderr: string, stdout: string): boolean {
 	);
 }
 
-function isDivergedFastForwardError(stderr: string, stdout: string): boolean {
-	const combined = `${stderr}\n${stdout}`.toLowerCase();
-	return (
-		combined.includes("not possible to fast-forward") ||
-		combined.includes("need to specify how to reconcile divergent branches") ||
-		combined.includes("cannot fast-forward")
+async function resolveDefaultBranch(pi: ExtensionAPI, workingDirectory: string): Promise<string> {
+	const originHead = await runGit(
+		pi,
+		["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+		workingDirectory,
 	);
+	if (originHead.code === 0) {
+		const fullReference = originHead.stdout.trim();
+		const slashIndex = fullReference.indexOf("/");
+		const branchName = slashIndex >= 0 ? fullReference.slice(slashIndex + 1) : fullReference;
+		if (branchName) {
+			return branchName;
+		}
+	}
+
+	for (const candidateBranch of ["main", "master"]) {
+		const refCheck = await runGit(
+			pi,
+			["show-ref", "--verify", "--quiet", `refs/heads/${candidateBranch}`],
+			workingDirectory,
+		);
+		if (refCheck.code === 0) {
+			return candidateBranch;
+		}
+	}
+
+	return "main";
 }
 
 async function detectInProgressGitOperation(
@@ -109,6 +191,34 @@ async function detectInProgressGitOperation(
 	return null;
 }
 
+async function findOtherWorktreeHoldingBranch(
+	pi: ExtensionAPI,
+	workingDirectory: string,
+	targetBranch: string,
+): Promise<string | null> {
+	const currentTopLevelResult = await runGit(pi, ["rev-parse", "--show-toplevel"], workingDirectory, 5_000);
+	const currentTopLevel = currentTopLevelResult.code === 0 ? currentTopLevelResult.stdout.trim() : "";
+
+	const listResult = await runGit(pi, ["worktree", "list", "--porcelain"], workingDirectory, 5_000);
+	if (listResult.code !== 0) {
+		return null;
+	}
+
+	const expectedRef = `refs/heads/${targetBranch}`;
+	let activeWorktreePath = "";
+	for (const rawLine of listResult.stdout.split("\n")) {
+		const line = rawLine.trim();
+		if (line.startsWith("worktree ")) {
+			activeWorktreePath = line.slice("worktree ".length).trim();
+		} else if (line === `branch ${expectedRef}` && activeWorktreePath && activeWorktreePath !== currentTopLevel) {
+			return activeWorktreePath;
+		} else if (line === "") {
+			activeWorktreePath = "";
+		}
+	}
+	return null;
+}
+
 async function hasTrackedDirtyChanges(pi: ExtensionAPI, workingDirectory: string): Promise<boolean> {
 	const statusResult = await runGit(
 		pi,
@@ -124,14 +234,40 @@ async function getTopStashSha(pi: ExtensionAPI, workingDirectory: string): Promi
 	return stashRefResult.code === 0 ? stashRefResult.stdout.trim() : "";
 }
 
-async function resolveDivergenceSummary(
+async function resolveUpstreamForBranch(
+	pi: ExtensionAPI,
+	workingDirectory: string,
+	targetBranch: string,
+): Promise<UpstreamResolution | null> {
+	const upstreamResult = await runGit(
+		pi,
+		["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+		workingDirectory,
+	);
+	if (upstreamResult.code === 0 && upstreamResult.stdout.trim()) {
+		const upstreamRef = upstreamResult.stdout.trim();
+		const slashIndex = upstreamRef.indexOf("/");
+		const remoteName = slashIndex > 0 ? upstreamRef.slice(0, slashIndex) : "origin";
+		const remoteBranch = slashIndex > 0 ? upstreamRef.slice(slashIndex + 1) : targetBranch;
+		return { remoteName, upstreamRef, remoteBranch };
+	}
+
+	const originCheck = await runGit(pi, ["remote", "get-url", "origin"], workingDirectory);
+	if (originCheck.code !== 0) {
+		return null;
+	}
+	return {
+		remoteName: "origin",
+		upstreamRef: `origin/${targetBranch}`,
+		remoteBranch: targetBranch,
+	};
+}
+
+async function getDivergenceCounts(
 	pi: ExtensionAPI,
 	workingDirectory: string,
 	upstreamRef: string,
-): Promise<string> {
-	if (!upstreamRef) {
-		return "";
-	}
+): Promise<DivergenceCounts | null> {
 	const countResult = await runGit(
 		pi,
 		["rev-list", "--left-right", "--count", `HEAD...${upstreamRef}`],
@@ -139,13 +275,70 @@ async function resolveDivergenceSummary(
 		5_000,
 	);
 	if (countResult.code !== 0) {
-		return "";
+		return null;
 	}
 	const parts = countResult.stdout.trim().split(/\s+/);
 	if (parts.length !== 2) {
-		return "";
+		return null;
 	}
-	return ` (${parts[0]} ahead, ${parts[1]} behind ${upstreamRef})`;
+	const ahead = Number.parseInt(parts[0], 10);
+	const behind = Number.parseInt(parts[1], 10);
+	if (Number.isNaN(ahead) || Number.isNaN(behind)) {
+		return null;
+	}
+	return { ahead, behind };
+}
+
+async function areAllLocalCommitsUpstream(
+	pi: ExtensionAPI,
+	workingDirectory: string,
+	upstreamRef: string,
+): Promise<boolean> {
+	const cherryResult = await runGit(pi, ["cherry", upstreamRef, "HEAD"], workingDirectory, 10_000);
+	if (cherryResult.code !== 0) {
+		return false;
+	}
+	const lines = cherryResult.stdout
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	return lines.length > 0 && lines.every((line) => line.startsWith("-"));
+}
+
+async function getLocalAheadCommitPreview(
+	pi: ExtensionAPI,
+	workingDirectory: string,
+	upstreamRef: string,
+): Promise<string[]> {
+	const logResult = await runGit(
+		pi,
+		["log", "--oneline", "--max-count=3", `${upstreamRef}..HEAD`],
+		workingDirectory,
+		5_000,
+	);
+	if (logResult.code !== 0) {
+		return [];
+	}
+	return logResult.stdout
+		.split("\n")
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+}
+
+function buildBackupBranchName(targetBranch: string): string {
+	const sanitized = targetBranch.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "branch";
+	const compactTimestamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..+$/, "").replace("T", "-");
+	return `backup/${sanitized}-${compactTimestamp}`;
+}
+
+function formatRestoreNote(outcome: AutostashRestoreOutcome): string {
+	if (outcome.conflictError) {
+		return ` · autostash preserved in git stash (${outcome.conflictError})`;
+	}
+	if (outcome.restored) {
+		return " · restored stashed changes";
+	}
+	return "";
 }
 
 export default function gitMainExtension(pi: ExtensionAPI) {
@@ -156,7 +349,7 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("main", {
-		description: "Switch to main (or a specified branch) and fast-forward pull safely",
+		description: "Switch to main (or a specified branch) and sync safely with upstream",
 		getArgumentCompletions: async (argumentPrefix: string): Promise<AutocompleteItem[] | null> => {
 			const branchListResult = await runGit(
 				pi,
@@ -164,19 +357,21 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 				currentWorkingDirectory,
 				2_000,
 			);
-			if (branchListResult.code !== 0) {
-				return null;
-			}
+			const branches =
+				branchListResult.code === 0
+					? branchListResult.stdout
+							.split("\n")
+							.map((line) => line.trim())
+							.filter((line) => line.length > 0)
+					: [];
 
 			const trimmedPrefix = argumentPrefix.trim();
-			const branches = branchListResult.stdout
-				.split("\n")
-				.map((line) => line.trim())
-				.filter((line) => line.length > 0);
-
 			const items: AutocompleteItem[] = [
 				...branches.map((branch) => ({ value: branch, label: branch })),
 				{ value: ".", label: ". (current branch)" },
+				{ value: "--rebase", label: "--rebase (rebase local commits if diverged)" },
+				{ value: "--merge", label: "--merge (merge upstream if diverged)" },
+				{ value: "--ff-only", label: "--ff-only (abort without prompt if diverged)" },
 			].filter((item) => item.value.startsWith(trimmedPrefix));
 
 			return items.length > 0 ? items : null;
@@ -196,6 +391,12 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 					context.ui.setStatus("git-main", statusText);
 				}
 			};
+
+			const parsedArguments = parseMainArguments(rawArguments);
+			if (parsedArguments.error) {
+				notify(parsedArguments.error, "error");
+				return;
+			}
 
 			const insideWorkTree = await runGit(pi, ["rev-parse", "--is-inside-work-tree"], workingDirectory);
 			if (insideWorkTree.code !== 0 || insideWorkTree.stdout.trim() !== "true") {
@@ -226,21 +427,15 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 			}
 			const currentBranch = currentBranchResult.stdout.trim();
 
-			const requestedBranch = rawArguments.trim();
-			if (requestedBranch.startsWith("-")) {
-				notify(`Invalid branch name: ${requestedBranch}`, "error");
-				return;
-			}
-
 			let targetBranch: string;
-			if (requestedBranch === ".") {
+			if (parsedArguments.requestedBranch === ".") {
 				if (currentBranch === "HEAD") {
 					notify("HEAD is detached; pass a branch name or run /main", "error");
 					return;
 				}
 				targetBranch = currentBranch;
-			} else if (requestedBranch.length > 0) {
-				targetBranch = requestedBranch;
+			} else if (parsedArguments.requestedBranch.length > 0) {
+				targetBranch = parsedArguments.requestedBranch;
 			} else {
 				targetBranch = await resolveDefaultBranch(pi, workingDirectory);
 			}
@@ -283,7 +478,7 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 				return false;
 			};
 
-			const restoreAutostash = async (): Promise<{ restored: boolean; conflictError?: string }> => {
+			const restoreAutostash = async (): Promise<AutostashRestoreOutcome> => {
 				if (!didCreateAutostash) {
 					return { restored: false };
 				}
@@ -305,6 +500,15 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 
 			try {
 				if (currentBranch !== targetBranch) {
+					const conflictingWorktree = await findOtherWorktreeHoldingBranch(pi, workingDirectory, targetBranch);
+					if (conflictingWorktree) {
+						notify(
+							`Branch '${targetBranch}' is already checked out in worktree ${conflictingWorktree} — run /worktree-done to return there, or run /main . to sync this branch`,
+							"error",
+						);
+						return;
+					}
+
 					setStatus(`git checkout ${targetBranch}…`);
 					let checkoutResult = await runGit(pi, ["checkout", targetBranch], workingDirectory);
 
@@ -349,15 +553,15 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 
 					if (checkoutResult.code !== 0) {
 						const restoreOutcome = await restoreAutostash();
-						const restoreNote = restoreOutcome.conflictError
-							? ` (stash restore also failed: ${restoreOutcome.conflictError})`
+						const untrackedHint = isUntrackedOverwriteError(checkoutResult.stderr, checkoutResult.stdout)
+							? " (move or remove the conflicting untracked files first)"
 							: "";
 						notify(
 							`Failed to switch to ${targetBranch}: ${summarizeGitError(
 								checkoutResult.stderr,
 								checkoutResult.stdout,
 								"git checkout failed",
-							)}${restoreNote}`,
+							)}${untrackedHint}${formatRestoreNote(restoreOutcome)}`,
 							"error",
 						);
 						return;
@@ -365,87 +569,302 @@ export default function gitMainExtension(pi: ExtensionAPI) {
 					switchedBranch = true;
 				}
 
+				const switchPrefix = switchedBranch ? `Switched to ${targetBranch} · ` : "";
 				const beforeShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
 				const beforeSha = beforeShaResult.code === 0 ? beforeShaResult.stdout.trim() : "";
 
-				const upstreamResult = await runGit(
-					pi,
-					["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-					workingDirectory,
-				);
-				let pullArguments: string[];
-				let upstreamRef = "";
-				if (upstreamResult.code === 0 && upstreamResult.stdout.trim()) {
-					upstreamRef = upstreamResult.stdout.trim();
-					pullArguments = ["pull", "--no-rebase", "--ff-only"];
-				} else {
-					const originCheck = await runGit(pi, ["remote", "get-url", "origin"], workingDirectory);
-					if (originCheck.code !== 0) {
-						const restoreOutcome = await restoreAutostash();
-						const switchPrefix = switchedBranch ? `Switched to ${targetBranch}` : `On ${targetBranch}`;
-						const stashSuffix = restoreOutcome.restored ? " · restored stashed changes" : "";
-						notify(
-							`${switchPrefix}, but no upstream or origin remote is configured to pull${stashSuffix}`,
-							"warning",
-						);
-						return;
-					}
-					upstreamRef = `origin/${targetBranch}`;
-					pullArguments = ["pull", "--no-rebase", "--ff-only", "origin", targetBranch];
-				}
-
-				setStatus(`git pull --no-rebase --ff-only (${targetBranch})…`);
-				let pullResult = await runGit(pi, pullArguments, workingDirectory, 60_000);
-
-				if (pullResult.code !== 0 && isDirtyTreeConflictError(pullResult.stderr, pullResult.stdout)) {
-					if (await ensureAutostash()) {
-						setStatus(`git pull --no-rebase --ff-only (${targetBranch})…`);
-						pullResult = await runGit(pi, pullArguments, workingDirectory, 60_000);
-					}
-				}
-
-				if (pullResult.code !== 0) {
+				const upstream = await resolveUpstreamForBranch(pi, workingDirectory, targetBranch);
+				if (!upstream) {
 					const restoreOutcome = await restoreAutostash();
-					const prefix = switchedBranch ? `Switched to ${targetBranch}, but ` : "";
-					const divergenceDetail = isDivergedFastForwardError(pullResult.stderr, pullResult.stdout)
-						? await resolveDivergenceSummary(pi, workingDirectory, upstreamRef)
-						: "";
-					const restoreNote = restoreOutcome.conflictError
-						? ` · autostash preserved in git stash (${restoreOutcome.conflictError})`
-						: restoreOutcome.restored
-							? " · restored stashed changes"
-							: "";
+					const branchPrefix = switchedBranch ? `Switched to ${targetBranch}` : `On ${targetBranch}`;
 					notify(
-						`${prefix}git pull --ff-only failed${divergenceDetail}: ${summarizeGitError(
-							pullResult.stderr,
-							pullResult.stdout,
-							"fast-forward pull failed",
-						)}${restoreNote}`,
-						"error",
-					);
-					return;
-				}
-
-				const afterShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
-				const afterSha = afterShaResult.code === 0 ? afterShaResult.stdout.trim() : "";
-
-				const restoreOutcome = await restoreAutostash();
-				const switchPrefix = switchedBranch ? `Switched to ${targetBranch} · ` : "";
-				const updateSummary =
-					beforeSha && afterSha && beforeSha !== afterSha
-						? `Updated ${targetBranch} (${beforeSha} → ${afterSha})`
-						: `${targetBranch} is already up to date${afterSha || beforeSha ? ` (${afterSha || beforeSha})` : ""}`;
-
-				if (restoreOutcome.conflictError) {
-					notify(
-						`${switchPrefix}${updateSummary}, but restoring autostash conflicted — changes remain in git stash (${restoreOutcome.conflictError})`,
+						`${branchPrefix}, but no upstream or origin remote is configured to pull${formatRestoreNote(restoreOutcome)}`,
 						"warning",
 					);
 					return;
 				}
 
-				const stashSuffix = restoreOutcome.restored ? " · restored stashed changes" : "";
-				notify(`${switchPrefix}${updateSummary}${stashSuffix}`, "info");
+				setStatus(`git fetch --prune ${upstream.remoteName}…`);
+				const fetchResult = await runGit(
+					pi,
+					["fetch", "--prune", upstream.remoteName],
+					workingDirectory,
+					60_000,
+				);
+				if (fetchResult.code !== 0) {
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}git fetch ${upstream.remoteName} failed: ${summarizeGitError(
+							fetchResult.stderr,
+							fetchResult.stdout,
+							"git fetch failed",
+						)}${formatRestoreNote(restoreOutcome)}`,
+						"error",
+					);
+					return;
+				}
+
+				const upstreamExists = await runGit(
+					pi,
+					["rev-parse", "--verify", "--quiet", upstream.upstreamRef],
+					workingDirectory,
+				);
+				if (upstreamExists.code !== 0) {
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Remote ref ${upstream.upstreamRef} does not exist (branch may not be pushed or was deleted on ${upstream.remoteName})${formatRestoreNote(restoreOutcome)}`,
+						"warning",
+					);
+					return;
+				}
+
+				const divergence = await getDivergenceCounts(pi, workingDirectory, upstream.upstreamRef);
+				if (!divergence) {
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Failed to compare ${targetBranch} with ${upstream.upstreamRef}${formatRestoreNote(restoreOutcome)}`,
+						"error",
+					);
+					return;
+				}
+
+				// Case 1: Already up to date (or strictly ahead of upstream).
+				if (divergence.behind === 0) {
+					const restoreOutcome = await restoreAutostash();
+					if (divergence.ahead > 0) {
+						notify(
+							`${switchPrefix}${targetBranch} has all commits from ${upstream.upstreamRef} (${divergence.ahead} local commit(s) ahead${beforeSha ? ` at ${beforeSha}` : ""})${formatRestoreNote(restoreOutcome)}`,
+							restoreOutcome.conflictError ? "warning" : "info",
+						);
+						return;
+					}
+					notify(
+						`${switchPrefix}${targetBranch} is already up to date${beforeSha ? ` (${beforeSha})` : ""}${formatRestoreNote(restoreOutcome)}`,
+						restoreOutcome.conflictError ? "warning" : "info",
+					);
+					return;
+				}
+
+				// Case 2: Clean fast-forward possible (ahead === 0, behind > 0).
+				if (divergence.ahead === 0) {
+					setStatus(`git merge --ff-only ${upstream.upstreamRef}…`);
+					let mergeResult = await runGit(
+						pi,
+						["merge", "--ff-only", upstream.upstreamRef],
+						workingDirectory,
+						60_000,
+					);
+					if (mergeResult.code !== 0 && isDirtyTreeConflictError(mergeResult.stderr, mergeResult.stdout)) {
+						if (await ensureAutostash()) {
+							setStatus(`git merge --ff-only ${upstream.upstreamRef}…`);
+							mergeResult = await runGit(
+								pi,
+								["merge", "--ff-only", upstream.upstreamRef],
+								workingDirectory,
+								60_000,
+							);
+						}
+					}
+					if (mergeResult.code !== 0) {
+						const restoreOutcome = await restoreAutostash();
+						const untrackedHint = isUntrackedOverwriteError(mergeResult.stderr, mergeResult.stdout)
+							? " (move or remove the conflicting untracked files first)"
+							: "";
+						notify(
+							`${switchPrefix}git merge --ff-only ${upstream.upstreamRef} failed: ${summarizeGitError(
+								mergeResult.stderr,
+								mergeResult.stdout,
+								"fast-forward failed",
+							)}${untrackedHint}${formatRestoreNote(restoreOutcome)}`,
+							"error",
+						);
+						return;
+					}
+
+					const afterShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
+					const afterSha = afterShaResult.code === 0 ? afterShaResult.stdout.trim() : "";
+					const restoreOutcome = await restoreAutostash();
+					const updateSummary =
+						beforeSha && afterSha && beforeSha !== afterSha
+							? `Updated ${targetBranch} (${beforeSha} → ${afterSha}, +${divergence.behind})`
+							: `Updated ${targetBranch}${afterSha ? ` (${afterSha})` : ""}`;
+					notify(
+						`${switchPrefix}${updateSummary}${formatRestoreNote(restoreOutcome)}`,
+						restoreOutcome.conflictError ? "warning" : "info",
+					);
+					return;
+				}
+
+				// Case 3: Branch diverged (ahead > 0 && behind > 0).
+				const allUpstream = await areAllLocalCommitsUpstream(pi, workingDirectory, upstream.upstreamRef);
+				const localPreview = await getLocalAheadCommitPreview(pi, workingDirectory, upstream.upstreamRef);
+
+				let chosenAction: "rebase" | "merge" | "reset-with-backup" | "cancel" = "cancel";
+				if (parsedArguments.strategy === "rebase") {
+					chosenAction = "rebase";
+				} else if (parsedArguments.strategy === "merge") {
+					chosenAction = "merge";
+				} else if (parsedArguments.strategy === "ff-only") {
+					const restoreOutcome = await restoreAutostash();
+					const previewNote = localPreview.length > 0 ? ` · local: ${localPreview.join("; ")}` : "";
+					notify(
+						`${switchPrefix}${targetBranch} diverged from ${upstream.upstreamRef} (${divergence.ahead} ahead, ${divergence.behind} behind)${previewNote} · run /main --rebase or /main --merge${formatRestoreNote(restoreOutcome)}`,
+						"error",
+					);
+					return;
+				} else if (context.hasUI) {
+					const rebaseOption = `Rebase ${divergence.ahead} local commit(s) onto ${upstream.upstreamRef} (recommended)`;
+					const mergeOption = `Merge ${upstream.upstreamRef} into ${targetBranch}`;
+					const resetOption = allUpstream
+						? `Reset ${targetBranch} to ${upstream.upstreamRef} (local commits appear already upstream; saves backup branch)`
+						: `Reset ${targetBranch} to ${upstream.upstreamRef} (saves backup branch first)`;
+					const cancelOption = "Cancel (keep diverged)";
+
+					const upstreamHint = allUpstream ? " · local patches appear already upstream" : "";
+					const selectedChoice = await context.ui.select(
+						`${targetBranch} diverged from ${upstream.upstreamRef} (${divergence.ahead} ahead, ${divergence.behind} behind${upstreamHint}):`,
+						allUpstream
+							? [resetOption, rebaseOption, mergeOption, cancelOption]
+							: [rebaseOption, mergeOption, resetOption, cancelOption],
+					);
+
+					if (selectedChoice === rebaseOption) {
+						chosenAction = "rebase";
+					} else if (selectedChoice === mergeOption) {
+						chosenAction = "merge";
+					} else if (selectedChoice === resetOption) {
+						chosenAction = "reset-with-backup";
+					} else {
+						chosenAction = "cancel";
+					}
+				} else {
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}${targetBranch} diverged from ${upstream.upstreamRef} (${divergence.ahead} ahead, ${divergence.behind} behind) · run /main --rebase or /main --merge${formatRestoreNote(restoreOutcome)}`,
+						"error",
+					);
+					return;
+				}
+
+				if (chosenAction === "cancel") {
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Kept ${targetBranch} diverged (${divergence.ahead} ahead, ${divergence.behind} behind ${upstream.upstreamRef})${formatRestoreNote(restoreOutcome)}`,
+						"warning",
+					);
+					return;
+				}
+
+				// Stash tracked dirty changes before rebase/merge/reset so operations never fail mid-flight.
+				await ensureAutostash();
+
+				if (chosenAction === "rebase") {
+					setStatus(`git rebase ${upstream.upstreamRef}…`);
+					const rebaseResult = await runGit(pi, ["rebase", upstream.upstreamRef], workingDirectory, 60_000);
+					if (rebaseResult.code !== 0) {
+						setStatus("Aborting conflicted rebase…");
+						await runGit(pi, ["rebase", "--abort"], workingDirectory, 15_000);
+						const restoreOutcome = await restoreAutostash();
+						notify(
+							`${switchPrefix}Rebase onto ${upstream.upstreamRef} conflicted and was aborted cleanly: ${summarizeGitError(
+								rebaseResult.stderr,
+								rebaseResult.stdout,
+								"git rebase failed",
+							)}${formatRestoreNote(restoreOutcome)}`,
+							"error",
+						);
+						return;
+					}
+
+					const afterShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
+					const afterSha = afterShaResult.code === 0 ? afterShaResult.stdout.trim() : "";
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Rebased ${targetBranch} onto ${upstream.upstreamRef} (${beforeSha} → ${afterSha})${formatRestoreNote(restoreOutcome)}`,
+						restoreOutcome.conflictError ? "warning" : "info",
+					);
+					return;
+				}
+
+				if (chosenAction === "merge") {
+					setStatus(`git merge --no-edit ${upstream.upstreamRef}…`);
+					const mergeResult = await runGit(
+						pi,
+						["merge", "--no-edit", upstream.upstreamRef],
+						workingDirectory,
+						60_000,
+					);
+					if (mergeResult.code !== 0) {
+						setStatus("Aborting conflicted merge…");
+						await runGit(pi, ["merge", "--abort"], workingDirectory, 15_000);
+						const restoreOutcome = await restoreAutostash();
+						notify(
+							`${switchPrefix}Merge from ${upstream.upstreamRef} conflicted and was aborted cleanly: ${summarizeGitError(
+								mergeResult.stderr,
+								mergeResult.stdout,
+								"git merge failed",
+							)}${formatRestoreNote(restoreOutcome)}`,
+							"error",
+						);
+						return;
+					}
+
+					const afterShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
+					const afterSha = afterShaResult.code === 0 ? afterShaResult.stdout.trim() : "";
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Merged ${upstream.upstreamRef} into ${targetBranch} (${beforeSha} → ${afterSha})${formatRestoreNote(restoreOutcome)}`,
+						restoreOutcome.conflictError ? "warning" : "info",
+					);
+					return;
+				}
+
+				if (chosenAction === "reset-with-backup") {
+					const backupBranch = buildBackupBranchName(targetBranch);
+					setStatus(`Creating backup branch ${backupBranch}…`);
+					const backupResult = await runGit(pi, ["branch", backupBranch, "HEAD"], workingDirectory, 10_000);
+					if (backupResult.code !== 0) {
+						const restoreOutcome = await restoreAutostash();
+						notify(
+							`${switchPrefix}Aborted reset because creating backup branch ${backupBranch} failed: ${summarizeGitError(
+								backupResult.stderr,
+								backupResult.stdout,
+								"git branch failed",
+							)}${formatRestoreNote(restoreOutcome)}`,
+							"error",
+						);
+						return;
+					}
+
+					setStatus(`git reset --hard ${upstream.upstreamRef}…`);
+					const resetResult = await runGit(
+						pi,
+						["reset", "--hard", upstream.upstreamRef],
+						workingDirectory,
+						30_000,
+					);
+					if (resetResult.code !== 0) {
+						const restoreOutcome = await restoreAutostash();
+						notify(
+							`${switchPrefix}git reset --hard ${upstream.upstreamRef} failed (backup kept at ${backupBranch}): ${summarizeGitError(
+								resetResult.stderr,
+								resetResult.stdout,
+								"git reset failed",
+							)}${formatRestoreNote(restoreOutcome)}`,
+							"error",
+						);
+						return;
+					}
+
+					const afterShaResult = await runGit(pi, ["rev-parse", "--short", "HEAD"], workingDirectory);
+					const afterSha = afterShaResult.code === 0 ? afterShaResult.stdout.trim() : "";
+					const restoreOutcome = await restoreAutostash();
+					notify(
+						`${switchPrefix}Reset ${targetBranch} to ${upstream.upstreamRef} (${afterSha}) · saved previous commits to ${backupBranch} (${beforeSha})${formatRestoreNote(restoreOutcome)}`,
+						restoreOutcome.conflictError ? "warning" : "info",
+					);
+					return;
+				}
 			} finally {
 				setStatus(undefined);
 			}
